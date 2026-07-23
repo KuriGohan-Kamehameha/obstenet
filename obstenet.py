@@ -1066,6 +1066,12 @@ _snap_lock = threading.Lock()
 # made the endpoint hang for hours). A bounded acquire converts that into a
 # clean 503 + Retry-After while the operator still sees the root wedge logged.
 SNAPSHOT_LOCK_TIMEOUT_S = float(os.environ.get("OBSTENET_SNAP_LOCK_TIMEOUT", "20"))
+# Bounded wait for _cam_lock on the camera-lifecycle paths that must never hang:
+# the camera watchdog, shutdown cleanup, and the /api/move power-recovery pause.
+# A full-res still (mode switch) holds _cam_lock for ~2.5s; this ceiling gives it
+# generous room to finish, while guaranteeing those paths defer (not block forever)
+# if a capture is genuinely wedged inside libcamera. See _camera_watchdog_loop.
+CAM_LOCK_TIMEOUT_S = float(os.environ.get("OBSTENET_CAM_LOCK_TIMEOUT", "8"))
 SNAPSHOT_DIR: str = os.path.expanduser("~/snapshots")
 
 _output = _StreamingOutput()
@@ -1101,7 +1107,12 @@ def _candidate_sizes() -> List[Tuple[int, int]]:
     return FALLBACK_SIZES[:]
 
 def _configure_camera() -> None:
-    """Lower-latency profile: small frame first, 2 buffers, target ~30fps."""
+    """Lower-latency profile: small frame first, 2 buffers, target ~30fps.
+
+    INVARIANT: callers MUST hold _cam_lock. `_picam2` is only ever created,
+    (re)configured, closed or nulled while _cam_lock is held, so the stream
+    watchdog can never close the device out from under an in-flight snapshot.
+    """
     global _picam2
     if _picam2 is None:
         _picam2 = Picamera2()
@@ -1139,6 +1150,7 @@ def _configure_camera() -> None:
     raise RuntimeError(f"Camera could not start. Tried {tried}. Last error: {last_err}")
 
 def _restart_camera() -> None:
+    # INVARIANT: callers MUST hold _cam_lock (see _configure_camera).
     try:
         if _picam2:
             try: _picam2.stop_recording()
@@ -1163,7 +1175,13 @@ def _recover_voltage_for_motion() -> bool:
     if lock is None:
         return False
     global _cam_last_start_ts
-    with lock:
+    # Bounded acquire: a wedged capture must not hang /api/move forever. If the
+    # camera is busy we simply skip the power-recovery pause and let the motion
+    # command proceed (the servo child clamps travel regardless).
+    if not lock.acquire(timeout=CAM_LOCK_TIMEOUT_S):
+        log.warning("POWER RECOVERY: camera busy; skipping pause (motion proceeds).")
+        return False
+    try:
         if cam is None or _picam2 is None:  # type: ignore[name-defined]
             return False
         log.warning("POWER RECOVERY: pausing camera to free headroom for motion command")
@@ -1177,6 +1195,8 @@ def _recover_voltage_for_motion() -> bool:
             pass
         globals()["_picam2"] = None
         _cam_last_start_ts = 0.0
+    finally:
+        lock.release()
 
     def _restart_later() -> None:
         time.sleep(0.75)
@@ -2304,6 +2324,10 @@ def api_led():
 def _cleanup() -> None:
     try: _servo.stop()
     except Exception: pass
+    # Bounded acquire: honor the camera-lifecycle invariant on shutdown too, but
+    # never let a wedged capture hold cleanup past systemd's TimeoutStopSec — a
+    # truly-stuck pipeline is reaped by the follow-up SIGKILL.
+    got = _cam_lock.acquire(timeout=min(CAM_LOCK_TIMEOUT_S, 5.0))
     try:
         if _picam2:
             try: _picam2.stop_recording()
@@ -2312,6 +2336,9 @@ def _cleanup() -> None:
             except Exception: pass
     except Exception:
         pass
+    finally:
+        if got:
+            _cam_lock.release()
 
 @atexit.register
 def _atexit() -> None: _cleanup()
@@ -2321,12 +2348,17 @@ def _sigterm(_signo, _frame):
 
 def _sighup(_signo, _frame):
     log.info("SIGHUP received: restarting camera pipeline.")
+    global _cam_last_start_ts
+    if not _cam_lock.acquire(timeout=CAM_LOCK_TIMEOUT_S):
+        log.warning("SIGHUP: camera busy; skipping pipeline restart.")
+        return
     try:
         _restart_camera()
-        global _cam_last_start_ts
         _cam_last_start_ts = time.monotonic()
     except Exception as e:
         log.error("Camera restart on SIGHUP failed: %s", e)
+    finally:
+        _cam_lock.release()
 
 signal.signal(signal.SIGTERM, _sigterm)
 signal.signal(signal.SIGINT, _sigterm)
@@ -2334,12 +2366,16 @@ signal.signal(signal.SIGHUP, _sighup)
 
 def _safe_boot_camera_with_retry() -> None:
     global _cam_last_start_ts
-    try:
-        _configure_camera()
-        _cam_last_start_ts = time.monotonic()
-    except Exception as e:
-        log.error("Initial camera start failed: %s (server will keep running; watchdog will retry)", e)
-        _cam_last_start_ts = 0.0
+    # Hold _cam_lock across configure to honor the lifecycle invariant. Called at
+    # startup (single-threaded) and from the cam-power-recover thread; a blocking
+    # acquire is correct in both — nothing else legitimately holds it for long.
+    with _cam_lock:
+        try:
+            _configure_camera()
+            _cam_last_start_ts = time.monotonic()
+        except Exception as e:
+            log.error("Initial camera start failed: %s (server will keep running; watchdog will retry)", e)
+            _cam_last_start_ts = 0.0
 
 def _camera_watchdog_loop():
     global _cam_backoff_s, _cam_last_start_ts
@@ -2362,7 +2398,20 @@ def _camera_watchdog_loop():
                 _cam_backoff_s = min(CAM_RESTART_BACKOFF_MAX_S, max(_cam_backoff_s * 1.6, CAM_RESTART_BACKOFF_S))
             else:
                 _cam_backoff_s = CAM_RESTART_BACKOFF_S
+            # Bounded acquire is the crux of the fix: a paused stream during a
+            # snapshot/power-recovery is EXPECTED, not a wedge. Never close the
+            # camera out from under an in-flight capture — wait (up to the
+            # ceiling) for it to release, then re-check; if it never releases
+            # (genuinely wedged), defer rather than block this thread forever.
+            if not _cam_lock.acquire(timeout=CAM_LOCK_TIMEOUT_S):
+                log.info("Camera busy (capture/recovery in progress); deferring watchdog restart.")
+                continue
             try:
+                # Re-check under the lock: the frame may have resumed while we
+                # waited (e.g. a snapshot just finished and restarted the stream).
+                age2 = _output.last_frame_age()
+                if _picam2 is not None and age2 is not None and age2 <= CAM_STALL_RESTART_S:
+                    continue
                 log.warning("Camera %s; restarting...", "stalled" if _picam2 else "down")
                 _restart_camera()
                 _camera_restart_times.append(time.monotonic())
@@ -2370,6 +2419,8 @@ def _camera_watchdog_loop():
                 log.info("Camera restart successful.")
             except Exception as e:
                 log.error("Camera restart failed: %s", e)
+            finally:
+                _cam_lock.release()
 
 def _start_all(force: bool = False) -> None:
     global _ha_base_url, _runtime_started
