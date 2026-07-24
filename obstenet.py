@@ -333,42 +333,92 @@ class VoltageMonitor:
     def _extract_current(self, payload: object) -> Tuple[Optional[float], Optional[str]]:
         return self._extract_numeric(payload, ("current", "current_a", "current_ma", "current_mA", "battery_current"))
 
+    def _pisugar_addr(self) -> Tuple[str, int]:
+        u = self._pisugar_url
+        if "://" in u:
+            u = u.split("://", 1)[1]
+        u = u.split("/", 1)[0]
+        if ":" in u:
+            host, _, port = u.rpartition(":")
+            try:
+                return (host or "127.0.0.1", int(port))
+            except ValueError:
+                return (u, 8423)
+        return (u or "127.0.0.1", 8423)
+
+    def _pisugar_query(self, commands: Tuple[str, ...]) -> Dict[str, str]:
+        """Speak pisugar-server's newline command protocol over TCP (default 8423).
+
+        pisugar-server exposes NO REST API: the HTTP port (8421) only serves the
+        static web UI and 404s on /api/v1/*, and 8422 is a bare websocket.  The
+        previous urllib-over-8423 implementation therefore never returned data,
+        and worse, every unparsed HTTP request left the server half of the socket
+        stuck in CLOSE-WAIT -- exhausting pisugar-server's 1024-fd budget within
+        the hour and silently killing the 8423 listener itself.
+        """
+        out: Dict[str, str] = {}
+        host, port = self._pisugar_addr()
+        buf = b""
+        try:
+            sock = socket.create_connection((host, port), timeout=1.0)
+        except Exception:
+            return out
+        try:
+            sock.settimeout(1.0)
+            sock.sendall(("\n".join(commands) + "\n").encode("utf-8"))
+            while buf.count(b"\n") < len(commands):
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        except Exception:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        for line in buf.decode("utf-8", "replace").splitlines():
+            key, sep, val = line.partition(":")
+            if sep:
+                out[key.strip()] = val.strip()
+        return out
+
+    @staticmethod
+    def _pisugar_float(raw: Optional[str]) -> Optional[float]:
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
     def _read_pisugar_voltage(self) -> Optional[float]:
         if not self._pisugar_enabled:
             return None
-        url = f"{self._pisugar_url}/api/v1/getBattery"
-        try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return self._normalize_pisugar_voltage(self._extract_voltage(data))
-        except Exception:
-            return None
+        data = self._pisugar_query(("get battery_v",))
+        return self._normalize_pisugar_voltage(self._pisugar_float(data.get("battery_v")))
 
     def _read_pisugar_status(self) -> Dict[str, Optional[float]]:
         if not self._pisugar_enabled:
             return {"voltage": None, "percent": None, "current_a": None}
-        url = f"{self._pisugar_url}/api/v1/getBattery"
-        try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            voltage = self._normalize_pisugar_voltage(self._extract_voltage(data))
-            percent = self._normalize_pisugar_percent(self._extract_percent(data))
-            current, key = self._extract_current(data)
-            current_a = self._normalize_pisugar_current(current, key)
-            if percent is None:
-                percent = self._read_pisugar_percent_fallback()
-            return {"voltage": voltage, "percent": percent, "current_a": current_a}
-        except Exception:
-            return {"voltage": None, "percent": None, "current_a": None}
+        data = self._pisugar_query(("get battery_v", "get battery", "get battery_i"))
+        voltage = self._normalize_pisugar_voltage(self._pisugar_float(data.get("battery_v")))
+        percent = self._normalize_pisugar_percent(self._pisugar_float(data.get("battery")))
+        current_a = self._normalize_pisugar_current(
+            self._pisugar_float(data.get("battery_i")), "battery_i"
+        )
+        if percent is None:
+            percent = self._read_pisugar_percent_fallback()
+        return {"voltage": voltage, "percent": percent, "current_a": current_a}
 
     def _read_pisugar_percent_fallback(self) -> Optional[float]:
-        url = f"{self._pisugar_url}/api/v1/getBatteryPercentage"
-        try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return self._normalize_pisugar_percent(self._extract_percent(data))
-        except Exception:
-            return None
+        data = self._pisugar_query(("get battery",))
+        return self._normalize_pisugar_percent(self._pisugar_float(data.get("battery")))
 
     def _normalize_pisugar_voltage(self, v: Optional[float]) -> Optional[float]:
         if v is None:
