@@ -7,7 +7,7 @@
 PAN_RANGE_DEG: tuple[int, int]  = (-90, 90)
 TILT_RANGE_DEG: tuple[int, int] = (-45, 90)
 PAN_INVERT: bool  = False
-TILT_INVERT: bool = True
+TILT_INVERT: bool = False
 PAN_HOME_DEG: int  = 0
 TILT_HOME_DEG: int = 70   # Neutral forward; avoids starting near a mechanical stop
 
