@@ -47,6 +47,12 @@ SERVO_IDLE_RELEASE_S: float = 5.0
 SERVO_RELEASE_AFTER_ACTION: bool = False
 SERVO_RELEASE_SETTLE_S: float = 0.15
 SERVO_SEND_TIMEOUT_S: float = 6.0
+# Servo-child restart governor (distinct from the camera watchdog below):
+# exponential backoff between restarts, and a per-hour cap after which the
+# manager PARKS rather than looping bus recovery on a hard fault.
+SERVO_RESTART_BACKOFF_S: float = 1.0
+SERVO_RESTART_BACKOFF_MAX_S: float = 30.0
+SERVO_RESTART_MAX_PER_HOUR: int = 20
 
 # --- Power management / brownout avoidance ---
 POWER_MGMT_ENABLED: bool = True
@@ -116,6 +122,7 @@ import glob
 import io
 import json
 import logging
+import math
 import resource
 import shutil
 import signal
@@ -217,6 +224,12 @@ except Exception:
 # Helpers
 # -----------------------------------------------------------------------------
 def _clamp(x: float, lo: float, hi: float) -> int:
+    # NaN/inf must never reach int(round(...)) -- that raises inside the servo
+    # child and costs a restart + full I2C bus recovery. Reject loudly instead;
+    # the request-level isfinite guards make this unreachable in practice.
+    x = float(x)
+    if not math.isfinite(x):
+        raise ValueError("non-finite angle: %r" % (x,))
     return int(lo) if x < lo else int(hi) if x > hi else int(round(x))
 
 
@@ -797,6 +810,13 @@ def _servo_child(cmd_q: MPQueue, resp_q: MPQueue, stop_evt: MPEvent) -> None:
         except Exception:
             pass
 
+    def _send_batch(rids, ok: bool, err: Optional[str] = None):
+        # Every caller whose command was folded into this batch gets a reply.
+        # Replying only to the survivor strands the others until
+        # SERVO_SEND_TIMEOUT_S, which then kills a perfectly healthy child.
+        for _rid in rids:
+            _send_state(_rid, ok, err)
+
     _ka_fail = 0
     while not stop_evt.is_set():
         now = time.monotonic()
@@ -835,22 +855,35 @@ def _servo_child(cmd_q: MPQueue, resp_q: MPQueue, stop_evt: MPEvent) -> None:
         base = cmd
         abs_p, abs_t = base.pan, base.tilt
         dp, dt = float(base.dp or 0), float(base.dt or 0)
+        coalesced: List[str] = []   # rids superseded by `base`, all owed a reply
         while True:
             try:
                 nxt: _Cmd = cmd_q.get_nowait()
             except Exception:
                 break
+            if nxt.op == "state":
+                # A read never coalesces with a write: answer it inline from the
+                # current position and keep draining.
+                _send_state(nxt.rid, True)
+                continue
             if nxt.op in ("move", "set"):
                 abs_p = nxt.pan if nxt.pan is not None else abs_p
                 abs_t = nxt.tilt if nxt.tilt is not None else abs_t
                 dp += float(nxt.dp or 0); dt += float(nxt.dt or 0)
+                coalesced.append(base.rid)
+                base = nxt
+                continue
+            # home / release / shutdown supersede the batch and terminate it.
+            coalesced.append(base.rid)
             base = nxt
+            break
+        batch = coalesced + [base.rid]
 
         try:
             if base.op == "shutdown":
-                _send_state(base.rid, True); break
+                _send_batch(batch, True); break
             elif base.op == "release":
-                _safe_enable(False); servo_enabled = False; _send_state(base.rid, True); continue
+                _safe_enable(False); servo_enabled = False; _send_batch(batch, True); continue
             elif base.op == "home":
                 _ensure_enabled()
                 pan, tilt = _clamp(PAN_HOME_DEG, PLO, PHI), _clamp(TILT_HOME_DEG, TLO, THI)
@@ -863,17 +896,17 @@ def _servo_child(cmd_q: MPQueue, resp_q: MPQueue, stop_evt: MPEvent) -> None:
                 pan  = _clamp(pan  + ( -1 if PAN_INVERT  else 1) * dp, PLO, PHI)
                 tilt = _clamp(tilt + ( -1 if TILT_INVERT else 1) * dt, TLO, THI)
             elif base.op == "state":
-                _send_state(base.rid, True); continue
+                _send_batch(batch, True); continue
             else:
-                _send_state(base.rid, False, f"Unknown op {base.op}"); continue
+                _send_batch(batch, False, f"Unknown op {base.op}"); continue
 
             _slew_to(pan, tilt)
             if SERVO_RELEASE_AFTER_ACTION:
                 time.sleep(max(0.0, SERVO_RELEASE_SETTLE_S))
                 _safe_enable(False); servo_enabled = False
-            _send_state(base.rid, True)
+            _send_batch(batch, True)
         except Exception as e:
-            _send_state(base.rid, False, str(e))
+            _send_batch(batch, False, str(e))
 
     _safe_enable(False)
 
@@ -936,8 +969,29 @@ class ServoManager:
         self._wd_th = threading.Thread(target=self._wd_loop, name="servo-wd", daemon=True)
         self._restart_count = 0
         self._rst_lock = threading.Lock()
+        # A deliberate stop() must not be undone by the watchdog 0.5s later.
+        self._stopping = threading.Event()
+        # Restart backoff + per-hour cap: a persistent HAT fault (brownout NACK,
+        # unseated HAT) must not loop restart + full I2C bus recovery forever.
+        self._restart_times: List[float] = []
+        self._backoff_s = 0.0
+        self._next_restart_ok = 0.0
+        self._last_restart_ts = 0.0
+        self._parked = False
+
+    def parked(self) -> bool:
+        return bool(self._parked)
+
+    def healthy(self) -> bool:
+        if self._parked or self._stopping.is_set():
+            return False
+        if not (self._proc and self._proc.is_alive()):
+            return False
+        return (time.monotonic() - self._last_hb) <= HEARTBEAT_GRACE_S
 
     def start(self) -> None:
+        if self._stopping.is_set():
+            return
         if self._proc and self._proc.is_alive():
             return
         self._stop_evt.clear()
@@ -947,6 +1001,9 @@ class ServoManager:
         if not self._wd_th.is_alive(): self._wd_th.start()
 
     def stop(self) -> None:
+        # Latch FIRST: _wd_loop / _restart_now / start() all honour _stopping, so
+        # nothing resurrects (and re-energises) the child behind our back.
+        self._stopping.set()
         try: self._send(_Cmd(rid=str(uuid.uuid4()), op="shutdown"), wait=False)
         except Exception: pass
         self._stop_evt.set()
@@ -965,6 +1022,11 @@ class ServoManager:
             if resp.kind == "heartbeat":
                 if resp.ok:
                     self._last_hb = time.monotonic()
+                    # A child that has been healthy for a minute clears the
+                    # backoff ladder so an isolated future fault restarts fast.
+                    if self._backoff_s and (self._last_hb - self._last_restart_ts) > 60.0:
+                        self._backoff_s = 0.0
+                        self._next_restart_ok = 0.0
                 else:
                     # Heartbeat reported a fault; restart child
                     try:
@@ -980,30 +1042,18 @@ class ServoManager:
     def _wd_loop(self) -> None:
         while True:
             time.sleep(0.5)
+            if self._stopping.is_set() or self._parked: continue
             if not self._proc: continue
             dead = not self._proc.is_alive()
             stale = (time.monotonic() - self._last_hb) > HEARTBEAT_GRACE_S
             if dead or stale:
-                log.warning("Servo process %s; attempting I2C recovery...", "died" if dead else "stalled")
+                # Delegate: open-coding terminate->recover->respawn here raced
+                # _restart_now (which holds _rst_lock) and could double-swap
+                # queues or briefly run two children on i2c-1.
                 try:
-                    if self._proc.is_alive():
-                        self._proc.terminate(); self._proc.join(timeout=1.5)
+                    self._restart_now("watchdog_dead" if dead else "watchdog_stale")
                 except Exception:
                     pass
-                # If it still hasn't exited, perform bus recovery before deciding to restart
-                try:
-                    _bus_recover()
-                except Exception:
-                    pass
-                if self._proc and self._proc.is_alive():
-                    log.error("Old servo process did not exit; skipping restart to avoid bus contention.")
-                    continue
-                with self._lock:
-                    for rid, ev in self._pending.items():
-                        self._results[rid] = _Resp(rid=rid, ok=False, error="servo restart"); ev.set()
-                    self._pending.clear()
-                self._restart_count += 1
-                self.start(); self._last_hb = time.monotonic()
 
     def _restart_now(self, reason: str) -> None:
         """Synchronously terminate and restart the servo child process."""
@@ -1011,6 +1061,31 @@ class ServoManager:
         if not self._rst_lock.acquire(blocking=False):
             return
         try:
+            if self._stopping.is_set() or self._parked:
+                return
+            now = time.monotonic()
+            if now < self._next_restart_ok:
+                return
+            self._restart_times = [t for t in self._restart_times if (now - t) < 3600.0]
+            if len(self._restart_times) >= SERVO_RESTART_MAX_PER_HOUR:
+                self._parked = True
+                log.error(
+                    "Servo manager PARKED: %d restarts in the last hour (last reason: %s). "
+                    "Servo routes will 503 and /api/health will report unhealthy until "
+                    "obstenet is restarted. Check HAT seating / supply voltage.",
+                    len(self._restart_times), reason)
+                try:
+                    if self._proc and self._proc.is_alive():
+                        self._proc.terminate(); self._proc.join(timeout=1.5)
+                except Exception:
+                    pass
+                with self._lock:
+                    for rid, ev in self._pending.items():
+                        self._results[rid] = _Resp(rid=rid, ok=False, error="servo parked")
+                        ev.set()
+                    self._pending.clear()
+                return
+            self._restart_times.append(now)
             log.warning("Restarting servo process (%s)...", reason)
             try:
                 if self._proc and self._proc.is_alive():
@@ -1042,10 +1117,19 @@ class ServoManager:
             self._proc = None
             self.start()
             self._last_hb = time.monotonic()
+            self._last_restart_ts = self._last_hb
+            self._backoff_s = min(
+                float(SERVO_RESTART_BACKOFF_MAX_S),
+                max(float(SERVO_RESTART_BACKOFF_S), self._backoff_s * 2.0))
+            self._next_restart_ok = self._last_hb + self._backoff_s
         finally:
             self._rst_lock.release()
 
     def _send(self, cmd: _Cmd, wait: bool) -> Optional[_Resp]:
+        if self._parked:
+            from flask import abort
+            abort(503, description="Servo subsystem parked after repeated faults; "
+                                   "check the HAT/supply and restart obstenet.")
         try:
             self._cmd_q.put(cmd, timeout=0.25)
         except Exception:
@@ -1863,6 +1947,9 @@ def _onvif_handle_ptz(body: str) -> Optional[str]:
         if ptz is not None:
             x = float(ptz.attrib.get("x", "0"))
             y = float(ptz.attrib.get("y", "0"))
+            if not (math.isfinite(x) and math.isfinite(y)):
+                log.warning("PTZ move ignored: non-finite x/y")
+                return _onvif_envelope("<tptz:ContinuousMoveResponse xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" />")
             try:
                 _servo.move(dp=float(x) * DEFAULT_STEP_DEG, dt=float(-y) * DEFAULT_STEP_DEG)
             except Exception as e:
@@ -2186,7 +2273,8 @@ _cam_last_start_ts: float = 0.0
 @app.get("/api/health")
 def api_health():
     try:
-        servo_ok = (time.monotonic() - _servo._last_hb) <= (HEARTBEAT_GRACE_S * 0.9)
+        servo_ok = (not _servo.parked()) and (
+            (time.monotonic() - _servo._last_hb) <= (HEARTBEAT_GRACE_S * 0.9))
     except Exception:
         servo_ok = False
     cam_age = _output.last_frame_age()
@@ -2197,7 +2285,10 @@ def api_health():
         rss_kb = -1
     restarts_last_hour = len([t for t in _camera_restart_times if (time.monotonic() - t) <= 3600.0])
     return jsonify({
-        "servo": {"ok": bool(servo_ok), "restarts": _servo._restart_count},
+        "servo": {"ok": bool(servo_ok), "restarts": _servo._restart_count,
+                  "parked": bool(_servo.parked()),
+                  "restarts_last_hour": len(_servo._restart_times),
+                  "restart_backoff_s": _servo._backoff_s},
         "camera": {"ok": bool(cam_ok), "last_frame_age_s": cam_age, "restarts_last_hour": restarts_last_hour, "backoff_s": _cam_backoff_s},
         "process": {"rss_kb": rss_kb}
     })
@@ -2232,6 +2323,8 @@ def api_set():
         tilt = float(d["tilt"]) if "tilt" in d else None
     except Exception:
         abort(400, description="'pan'/'tilt' must be numeric.")
+    if (pan is not None and not math.isfinite(pan)) or (tilt is not None and not math.isfinite(tilt)):
+        abort(400, description="'pan'/'tilt' must be finite numbers.")
     if pan is not None and not (PAN_RANGE_DEG[0] <= pan <= PAN_RANGE_DEG[1]):
         abort(400, description=f"'pan' must be in {PAN_RANGE_DEG}.")
     if tilt is not None and not (TILT_RANGE_DEG[0] <= tilt <= TILT_RANGE_DEG[1]):
@@ -2248,6 +2341,10 @@ def api_move():
         dp = float(d.get("dp", 0)); dt = float(d.get("dt", 0))
     except Exception:
         abort(400, description="Invalid 'dp'/'dt'. Must be numeric.")
+    # NaN passes `abs(x) > 45` (all NaN comparisons are False) and used to reach
+    # int(round(nan)) in the child -> crash + bus recovery, remotely triggerable.
+    if not (math.isfinite(dp) and math.isfinite(dt)):
+        abort(400, description="'dp'/'dt' must be finite numbers.")
     if abs(dp) > 45 or abs(dt) > 45:
         abort(400, description="Single move too large; limit |dp|,|dt| <= 45.")
     hdp, hdt = _view_deltas_to_hw(dp, dt)
