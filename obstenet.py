@@ -88,6 +88,13 @@ ONVIF_PTZ_PATH: str = "/onvif/ptz_service"
 
 # --- Resilience: camera watchdog/backoff ---
 CAM_STALL_RESTART_S: float = 2.5        # no frame for this long => restart camera
+# A full-res snapshot mode-switches the sensor and pauses the stream for
+# several seconds; that pause is EXPECTED, not a stall. With kudzu-face
+# hires-polling this camera every few seconds whenever a person is present,
+# the watchdog was restarting a healthy camera 50+ times/hour (2026-07-26
+# paralysis). Frames within this window of a completed snapshot get grace.
+SNAPSHOT_STALL_GRACE_S: float = 8.0
+_last_snapshot_done_ts: float = 0.0
 CAM_MIN_UPTIME_OK_S: float = 20.0
 CAM_RESTART_BACKOFF_S: float = 5.0
 CAM_RESTART_BACKOFF_MAX_S: float = 60.0
@@ -1375,6 +1382,14 @@ def _capture_fullres_jpeg(save_path: Optional[str] = None) -> bytes:
     """Capture a full-resolution JPEG, temporarily pausing the stream if needed.
     Returns the JPEG bytes. If save_path is provided, saves to that path.
     """
+    global _picam2, _last_snapshot_done_ts
+    try:
+        return _capture_fullres_jpeg_inner(save_path)
+    finally:
+        _last_snapshot_done_ts = time.monotonic()
+
+
+def _capture_fullres_jpeg_inner(save_path: Optional[str] = None) -> bytes:
     global _picam2
     with _cam_lock:
         # Ensure snapshots dir exists
@@ -2557,6 +2572,9 @@ def _camera_watchdog_loop():
             need_restart = True
         elif age is None or age > CAM_STALL_RESTART_S:
             need_restart = True
+            if now - _last_snapshot_done_ts < SNAPSHOT_STALL_GRACE_S:
+                # stream pause caused by a just-finished full-res snapshot
+                need_restart = False
         if need_restart:
             recent = [t for t in _camera_restart_times if now - t <= 3600.0]
             if len(recent) >= CAM_RESTARTS_MAX_PER_HOUR:
