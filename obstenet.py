@@ -258,6 +258,11 @@ class VoltageMonitor:
         self._samples: deque[Tuple[float, Optional[float], Optional[float], Optional[float]]] = deque()
         self._uv_now = False
         self._uv_seen = False
+        self._pisugar_sock = None            # persistent line-protocol conn
+        self._pisugar_io_lock = threading.Lock()
+        self._pisugar_cache: Dict[str, str] = {}
+        self._pisugar_cache_ts = 0.0
+        self._pisugar_min_interval_s = 1.0   # 10Hz connect churn kills pisugar-server
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._th: Optional[threading.Thread] = None
@@ -295,8 +300,10 @@ class VoltageMonitor:
                     self._update_samples_locked(v, current_a, power_w)
                     self._uv_now = uv_now
                     self._uv_seen = uv_seen
-            except Exception:
-                pass
+            except Exception as _run_exc:
+                if not hasattr(self, "_run_dbg_ts") or time.monotonic() - self._run_dbg_ts > 30:
+                    self._run_dbg_ts = time.monotonic()
+                    log.warning("vmon sample failed: %r", _run_exc, exc_info=True)
             time.sleep(1.0 / self._sample_hz)
 
     def _sample_once(self) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float], bool, bool]:
@@ -360,46 +367,61 @@ class VoltageMonitor:
         return (u or "127.0.0.1", 8423)
 
     def _pisugar_query(self, commands: Tuple[str, ...]) -> Dict[str, str]:
-        """Speak pisugar-server's newline command protocol over TCP (default 8423).
+        """Speak pisugar-server's newline protocol over ONE PERSISTENT socket.
 
-        pisugar-server exposes NO REST API: the HTTP port (8421) only serves the
-        static web UI and 404s on /api/v1/*, and 8422 is a bare websocket.  The
-        previous urllib-over-8423 implementation therefore never returned data,
-        and worse, every unparsed HTTP request left the server half of the socket
-        stuck in CLOSE-WAIT -- exhausting pisugar-server's 1024-fd budget within
-        the hour and silently killing the 8423 listener itself.
+        2026-07-26: a fresh TCP connection per sample (~36k accepts/hour at
+        10 Hz) reliably collapses pisugar-server 2.3.0's connection runtime --
+        both its 8423 TCP and UDS listeners go connection-refused -- and the
+        listener-heal timer then restarted the server every ~4 min, whose
+        startup I2C traffic collided with servo writes: the servo child fell
+        into a watchdog_stale/response_timeout restart storm = the 2026-07-26
+        both-units PTZ paralysis. One persistent connection (reconnect on
+        error, guarded by a lock) plus >=1 s result caching removes the accept
+        churn entirely; a refused connect to a dead server stays cheap.
         """
-        out: Dict[str, str] = {}
-        host, port = self._pisugar_addr()
-        buf = b""
-        try:
-            sock = socket.create_connection((host, port), timeout=1.0)
-        except Exception:
-            return out
-        try:
-            sock.settimeout(1.0)
-            sock.sendall(("\n".join(commands) + "\n").encode("utf-8"))
-            while buf.count(b"\n") < len(commands):
-                chunk = sock.recv(4096)
-                if not chunk:
+        with self._pisugar_io_lock:
+            now = time.monotonic()
+            if now - self._pisugar_cache_ts < self._pisugar_min_interval_s:
+                return dict(self._pisugar_cache)
+            out: Dict[str, str] = {}
+            buf = b""
+            for _attempt in (1, 2):  # one reconnect attempt on a stale socket
+                sock = self._pisugar_sock
+                if sock is None:
+                    try:
+                        host, port = self._pisugar_addr()
+                        sock = socket.create_connection((host, port), timeout=1.0)
+                        sock.settimeout(1.0)
+                        self._pisugar_sock = sock
+                    except Exception:
+                        self._pisugar_sock = None
+                        break
+                try:
+                    sock.sendall(("\n".join(commands) + "\n").encode("utf-8"))
+                    buf = b""
+                    while buf.count(b"\n") < len(commands):
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            raise ConnectionError("pisugar closed the connection")
+                        buf += chunk
                     break
-                buf += chunk
-        except Exception:
-            pass
-        finally:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                sock.close()
-            except Exception:
-                pass
-        for line in buf.decode("utf-8", "replace").splitlines():
-            key, sep, val = line.partition(":")
-            if sep:
-                out[key.strip()] = val.strip()
-        return out
+                except Exception as _pq_exc:
+                    log.warning("pisugar query attempt failed: %r", _pq_exc)
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    self._pisugar_sock = None
+                    buf = b""
+                    continue
+            for line in buf.decode("utf-8", "replace").splitlines():
+                key, sep, val = line.partition(":")
+                if sep:
+                    out[key.strip()] = val.strip()
+            if out:
+                self._pisugar_cache = dict(out)
+                self._pisugar_cache_ts = now
+            return out
 
     @staticmethod
     def _pisugar_float(raw: Optional[str]) -> Optional[float]:
